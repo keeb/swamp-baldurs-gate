@@ -1,0 +1,18 @@
+manifestVersion: 1
+name: "@keeb/baldurs-gate"
+version: "2026.11.26.1"
+license: MIT
+description: "Baldur's Gate (EE / EET) game data from the installed game — items and their sources, spells, kits, companions, stores, rule tables, saves, area maps, and party gear planning"
+repository: https://github.com/keeb/swamp-baldurs-gate
+platforms: []
+additionalFiles:
+  - README.md
+  - LICENSE.txt
+labels:
+  - games
+  - baldurs-gate
+  - infinity-engine
+behaviors:
+  - bg_game.ts
+  - bg_lookup.ts
+  - bg_plan.ts

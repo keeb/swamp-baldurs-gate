@@ -70,7 +70,7 @@ const FindArgsSchema = z.object({
 });
 
 const GetArgsSchema = z.object({
-  id: z.string().min(1).describe(
+  id: z.string().trim().min(1).describe(
     "Resource name (e.g. sw1h04), kit row name (e.g. BERSERKER), or a name or part of one",
   ),
 });
@@ -104,26 +104,23 @@ type Ctx = {
     name: string,
     data: Rec,
   ) => Promise<{ name: string }>;
-  dataRepository: {
-    getContent: (
-      type: string,
-      model: string,
-      dataName: string,
-    ) => Promise<Uint8Array | null>;
-  };
+  queryData: (predicate: string) => Promise<unknown[]>;
 };
 
 const GAME_TYPE = "@keeb/bg-game";
-const decoder = new TextDecoder();
 
+/** Latest `dataName` written by the game instance, or null. Works on remote workers. */
 async function load(ctx: Ctx, dataName: string): Promise<Rec | null> {
-  const bytes = await ctx.dataRepository.getContent(
-    GAME_TYPE,
-    ctx.globalArgs.game,
-    dataName,
-  );
-  if (!bytes) return null;
-  return JSON.parse(decoder.decode(bytes)) as Rec;
+  const rows = await ctx.queryData(
+    `modelName == ${JSON.stringify(ctx.globalArgs.game)} && modelType == ${
+      JSON.stringify(GAME_TYPE)
+    } && name == ${JSON.stringify(dataName)}`,
+  ) as { attributes?: Rec }[];
+  return rows[0]?.attributes ?? null;
+}
+
+function syncHint(ctx: Ctx): string {
+  return `Run: swamp behavior run ${ctx.globalArgs.game} sync`;
 }
 
 function scopeList(ctx: Ctx): string[] {
@@ -140,12 +137,18 @@ async function loadRecords(ctx: Ctx): Promise<Rec[]> {
     const meta = await load(ctx, "meta");
     if (!meta) {
       throw new Error(
-        `No index found on "${ctx.globalArgs.game}". Run: swamp behavior run ${ctx.globalArgs.game} sync`,
+        `No index found on "${ctx.globalArgs.game}". ${syncHint(ctx)}`,
       );
     }
-    const known = Object.keys(
-      (domain === "item" ? meta.itemGroups : meta.spellTypes) as Rec,
-    );
+    const groups = domain === "item" ? meta.itemGroups : meta.spellTypes;
+    if (!groups || typeof groups !== "object") {
+      throw new Error(
+        `${ctx.globalArgs.game}/meta has no ${
+          domain === "item" ? "itemGroups" : "spellTypes"
+        } (index from an older or failed sync). ${syncHint(ctx)}`,
+      );
+    }
+    const known = Object.keys(groups as Rec);
     const wanted = scope.length ? scope : known;
     const missing = wanted.filter((w) => !known.includes(w));
     if (missing.length) {
@@ -156,14 +159,18 @@ async function loadRecords(ctx: Ctx): Promise<Rec[]> {
       );
     }
     const out: Rec[] = [];
+    const key = domain === "item" ? "items" : "spells";
     for (const group of wanted) {
-      const data = await load(
-        ctx,
-        `${domain === "item" ? "items" : "spells"}-${slug(group)}`,
-      );
-      const list =
-        (data?.[domain === "item" ? "items" : "spells"] ?? []) as Rec[];
-      out.push(...list);
+      const dataName = `${key}-${slug(group)}`;
+      const data = await load(ctx, dataName);
+      if (!data || !Array.isArray(data[key])) {
+        throw new Error(
+          `${ctx.globalArgs.game}/meta lists ${domain} group "${group}" but ${ctx.globalArgs.game}/${dataName} is missing (partial sync). ${
+            syncHint(ctx)
+          }`,
+        );
+      }
+      out.push(...(data[key] as Rec[]));
     }
     return out;
   }
@@ -173,12 +180,14 @@ async function loadRecords(ctx: Ctx): Promise<Rec[]> {
     ? "npcs"
     : "stores";
   const data = await load(ctx, dataName);
-  if (!data) {
+  if (!data || !Array.isArray(data[dataName])) {
     throw new Error(
-      `No index found on "${ctx.globalArgs.game}". Run: swamp behavior run ${ctx.globalArgs.game} sync`,
+      `No ${dataName} index found on "${ctx.globalArgs.game}". ${
+        syncHint(ctx)
+      }`,
     );
   }
-  return (data[dataName] ?? []) as Rec[];
+  return data[dataName] as Rec[];
 }
 
 function words(s: string | undefined): string[] {
@@ -390,6 +399,11 @@ export const behavior = {
       arguments: FindArgsSchema,
       execute: async (args: FindArgs, ctx: Ctx) => {
         const domain = ctx.globalArgs.domain;
+        ctx.logger.info("Finding {domain} in {scope} of {game}", {
+          domain,
+          scope: ctx.globalArgs.groups || "all",
+          game: ctx.globalArgs.game,
+        });
         let records = await loadRecords(ctx);
         const q = words(args.q);
         const nameWords = words(args.name);
@@ -548,6 +562,11 @@ export const behavior = {
           shown: shown.length,
           rows,
         });
+        ctx.logger.info("Wrote {name} ({shown} of {total} rows)", {
+          name: handle.name,
+          shown: shown.length,
+          total: records.length,
+        });
         return { dataHandles: [handle] };
       },
     },
@@ -557,6 +576,12 @@ export const behavior = {
       arguments: GetArgsSchema,
       execute: async (args: z.infer<typeof GetArgsSchema>, ctx: Ctx) => {
         const domain = ctx.globalArgs.domain;
+        ctx.logger.info("Getting {id} from {domain} in {scope} of {game}", {
+          id: args.id,
+          domain,
+          scope: ctx.globalArgs.groups || "all",
+          game: ctx.globalArgs.game,
+        });
         const records = await loadRecords(ctx);
         const id = args.id.toLowerCase();
         const keyOf = (r: Rec) =>
@@ -655,6 +680,10 @@ export const behavior = {
           matches: matches.length,
           record,
           others,
+        });
+        ctx.logger.info("Wrote {name} ({matches} matches)", {
+          name: handle.name,
+          matches: matches.length,
         });
         return { dataHandles: [handle] };
       },

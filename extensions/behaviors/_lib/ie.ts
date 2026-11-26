@@ -126,6 +126,8 @@ export class Game {
   private keyRes = new Map<string, { bif: number; idx: number }>();
   private bifs: Bif[] = [];
   private bifNames: string[] = [];
+  /** Archives and override files that could not be read (each listed once, when first touched). */
+  problems: string[] = [];
 
   private constructor(dir: string, tlk: Uint8Array) {
     this.dir = dir;
@@ -255,7 +257,8 @@ export class Game {
     if (ovr) {
       try {
         return Deno.readFileSync(ovr);
-      } catch {
+      } catch (e) {
+        this.problems.push(`${ovr}: ${(e as Error).message}`);
         return null;
       }
     }
@@ -271,10 +274,12 @@ export class Game {
       const path = Game.resolveCase(this.dir, this.bifNames[bifIndex]);
       if (!path) {
         bif.broken = true;
+        this.problems.push(`${this.bifNames[bifIndex]}: not found`);
         return null;
       }
+      let file: Deno.FsFile | null = null;
       try {
-        const file = Deno.openSync(path, { read: true });
+        file = Deno.openSync(path, { read: true });
         const head = new Uint8Array(20);
         file.readSync(head);
         const sig = latin1.decode(head.subarray(0, 8));
@@ -282,6 +287,7 @@ export class Game {
           // compressed archives (BIFC / "BIF V1.0") are not used by the EE games
           file.close();
           bif.broken = true;
+          this.problems.push(`${path}: unsupported archive signature ${sig}`);
           return null;
         }
         const hv = view(head);
@@ -308,8 +314,14 @@ export class Game {
         bif.path = path;
         bif.file = file;
         bif.entries = entries;
-      } catch {
+      } catch (e) {
+        try {
+          file?.close();
+        } catch {
+          // already closed
+        }
         bif.broken = true;
+        this.problems.push(`${path}: ${(e as Error).message}`);
         return null;
       }
     }

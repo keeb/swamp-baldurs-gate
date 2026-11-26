@@ -125,10 +125,35 @@ const AreasSchema = z.object({
 const ItemSchema = z.object({
   resref: z.string(),
   name: z.string(),
+  unidentifiedName: z.string(),
   type: z.string(),
+  /** Weapon proficiency, null for non-weapons. */
+  proficiency: z.string().nullable(),
   group: z.string(),
   enchantment: z.number(),
   price: z.number(),
+  weight: z.number(),
+  twoHanded: z.boolean(),
+  droppable: z.boolean(),
+  magical: z.boolean(),
+  cursed: z.boolean(),
+  /** Class, race and alignment usability bits (UNUSABLE_BITS). */
+  unusableBits: z.number(),
+  /** Kit usability bits (bytes 0x29/0x2b/0x2d/0x2f as one mask). */
+  kitUnusable: z.number(),
+  minStrength: z.number(),
+  attack: z.object({
+    kind: z.string(),
+    dice: z.string(),
+    average: z.number(),
+    thac0: z.number(),
+    speed: z.number(),
+    damageType: z.string(),
+    range: z.number(),
+  }).nullable(),
+  armorClass: z.number().nullable(),
+  /** Effects applied while equipped, as readable lines. */
+  equipped: z.array(z.string()),
   description: z.string(),
   where: z.array(LocationSchema),
   /** Every area any source of this item is in (all sources, not just the first MAX_LOCATIONS). */
@@ -138,7 +163,7 @@ const ItemSchema = z.object({
   takenBy: z.array(LocationSchema.extend({ action: z.string() })),
   takenByCount: z.number(),
   campaigns: z.array(z.string()),
-}).passthrough();
+});
 
 const ItemGroupSchema = z.object({
   generatedAt: z.string(),
@@ -416,13 +441,28 @@ type Location = z.infer<typeof LocationSchema>;
 type Handle = { name: string };
 type WriteCtx = {
   globalArgs: GlobalArgs;
-  logger: { info: (msg: string, props?: Record<string, unknown>) => void };
+  logger: {
+    info: (msg: string, props?: Record<string, unknown>) => void;
+    warning: (msg: string, props?: Record<string, unknown>) => void;
+  };
   writeResource: (
     spec: string,
     name: string,
     data: Record<string, unknown>,
   ) => Promise<Handle>;
 };
+
+/** Warn about every archive or override file the run could not read. */
+function warnProblems(g: Game, context: WriteCtx): void {
+  for (const p of g.problems) {
+    context.logger.warning(
+      "Unreadable game file, its resources are skipped: {problem}",
+      {
+        problem: p,
+      },
+    );
+  }
+}
 
 const CLASS_NAMES: Record<number, string> = {
   1: "MAGE",
@@ -1004,6 +1044,9 @@ export const behavior = {
       execute: async (_args: Record<string, never>, context: WriteCtx) => {
         const started = performance.now();
         const now = new Date().toISOString();
+        context.logger.info("Indexing {dir}", {
+          dir: context.globalArgs.gameDir,
+        });
         const g = Game.open(
           context.globalArgs.gameDir,
           context.globalArgs.lang,
@@ -1883,6 +1926,7 @@ export const behavior = {
             { ...counts, groups: groups.size, seconds },
           );
         } finally {
+          warnProblems(g, context);
           g.close();
         }
         return { dataHandles: handles };
@@ -1931,7 +1975,17 @@ export const behavior = {
             ",",
           )
             .toLowerCase() || null;
-        const re = args.vars ? new RegExp(args.vars, "i") : null;
+        let re: RegExp | null = null;
+        if (args.vars) {
+          try {
+            re = new RegExp(args.vars, "i");
+          } catch (e) {
+            throw new Error(
+              `vars is not a valid regular expression: ${(e as Error).message}`,
+            );
+          }
+        }
+        context.logger.info("Reading saves in {dir}", { dir: saveDir });
         const g = Game.open(
           context.globalArgs.gameDir,
           context.globalArgs.lang,
@@ -1961,16 +2015,32 @@ export const behavior = {
               throw new Error(`No items in group ${args.group}`);
             }
           }
-          const dirs = [...Deno.readDirSync(saveDir)].filter((e) =>
-            e.isDirectory
-          )
-            .map((e) => {
+          let entries: Deno.DirEntry[];
+          try {
+            entries = [...Deno.readDirSync(saveDir)];
+          } catch (e) {
+            throw new Error(
+              `Cannot read save directory ${saveDir}: ${
+                (e as Error).message
+              }. Pass --input saveDir=<dir>.`,
+            );
+          }
+          const dirs = entries.filter((e) => e.isDirectory)
+            .flatMap((e) => {
               const path = `${saveDir}/${e.name}`;
-              return {
-                name: e.name,
-                path,
-                mtime: Deno.statSync(`${path}/BALDUR.gam`).mtime,
-              };
+              try {
+                return [{
+                  name: e.name,
+                  path,
+                  mtime: Deno.statSync(`${path}/BALDUR.gam`).mtime,
+                }];
+              } catch {
+                context.logger.warning(
+                  "Skipping {name}: no BALDUR.gam (not a save)",
+                  { name: e.name },
+                );
+                return [];
+              }
             })
             .sort((a, b) =>
               (a.mtime?.getTime() ?? 0) - (b.mtime?.getTime() ?? 0)
@@ -1978,8 +2048,21 @@ export const behavior = {
           const raceIds = g.ids("race");
           const alignIds = g.ids("alignmen");
           const saves = [];
+          const areaNames = eetAreaNames(g.dir);
           for (const d of dirs) {
-            const s = readSave(d.path);
+            let s: ReturnType<typeof readSave>;
+            try {
+              s = readSave(d.path);
+            } catch (e) {
+              context.logger.warning(
+                "Skipping unreadable save {name}: {error}",
+                {
+                  name: d.name,
+                  error: (e as Error).message,
+                },
+              );
+              continue;
+            }
             for (
               const c of [
                 ...s.party,
@@ -2107,7 +2190,7 @@ export const behavior = {
             const here = cur
               ? {
                 area: cur.resref,
-                areaName: null,
+                areaName: areaNames.get(cur.resref) ?? null,
                 containers: cur.containers.filter((c) => c.items.length).map((
                   c,
                 ) => ({
@@ -2244,6 +2327,7 @@ export const behavior = {
           );
           return { dataHandles: [handle] };
         } finally {
+          warnProblems(g, context);
           g.close();
         }
       },
@@ -2279,6 +2363,7 @@ export const behavior = {
         context: WriteCtx,
       ) => {
         const area = args.area.toLowerCase();
+        context.logger.info("Rendering map of {area}", { area });
         const g = Game.open(
           context.globalArgs.gameDir,
           context.globalArgs.lang,
@@ -2298,6 +2383,7 @@ export const behavior = {
           const handle = await context.writeResource("map", `map-${area}`, rec);
           return { dataHandles: [handle] };
         } finally {
+          warnProblems(g, context);
           g.close();
         }
       },
@@ -2309,6 +2395,7 @@ export const behavior = {
         requests: z.array(MapRequestSchema).describe("One entry per map"),
       }),
       execute: async (args: { requests: MapRequest[] }, context: WriteCtx) => {
+        context.logger.info("Rendering {n} maps", { n: args.requests.length });
         const g = Game.open(
           context.globalArgs.gameDir,
           context.globalArgs.lang,
@@ -2322,6 +2409,7 @@ export const behavior = {
             );
           }
         } finally {
+          warnProblems(g, context);
           g.close();
         }
         return { dataHandles: handles };
@@ -2334,6 +2422,9 @@ export const behavior = {
         q: z.string().optional().describe("Substring of the table name"),
       }),
       execute: async (args: { q?: string }, context: WriteCtx) => {
+        context.logger.info("Listing 2DA tables matching {q}", {
+          q: args.q ?? "*",
+        });
         const g = Game.open(
           context.globalArgs.gameDir,
           context.globalArgs.lang,
@@ -2353,6 +2444,7 @@ export const behavior = {
           });
           return { dataHandles: [handle] };
         } finally {
+          warnProblems(g, context);
           g.close();
         }
       },
@@ -2369,6 +2461,7 @@ export const behavior = {
         args: { name: string; row?: string },
         context: WriteCtx,
       ) => {
+        context.logger.info("Reading table {name}", { name: args.name });
         const g = Game.open(
           context.globalArgs.gameDir,
           context.globalArgs.lang,
@@ -2403,6 +2496,7 @@ export const behavior = {
           );
           return { dataHandles: [handle] };
         } finally {
+          warnProblems(g, context);
           g.close();
         }
       },
@@ -2449,6 +2543,11 @@ export const behavior = {
         },
         context: WriteCtx,
       ) => {
+        context.logger.info("Computing build {label}: {cls} level {level}", {
+          label: args.label,
+          cls: args.className,
+          level: args.level,
+        });
         const g = Game.open(
           context.globalArgs.gameDir,
           context.globalArgs.lang,
@@ -2631,6 +2730,7 @@ export const behavior = {
           );
           return { dataHandles: [handle] };
         } finally {
+          warnProblems(g, context);
           g.close();
         }
       },

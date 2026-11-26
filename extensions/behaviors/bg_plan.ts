@@ -14,6 +14,7 @@
  * @module
  */
 import { z } from "npm:zod@4";
+import { dirname, relative } from "node:path";
 import { slug } from "./_lib/ie.ts";
 
 // ---------------------------------------------------------------- arguments
@@ -21,7 +22,9 @@ const MemberSchema = z.object({
   key: z.string().describe("Short id used in the plan, e.g. PC"),
   saveName: z.string().describe("Name of the character in the save"),
   label: z.string().describe("Display name"),
-  h2: z.string().describe("Heading of this character's table in levels.html"),
+  h2: z.string().optional().describe(
+    "Heading of this character's table in the levels file (omit to use the save's proficiencies only)",
+  ),
   kit: z.number().int().default(0).describe(
     "kitlist UNUSABLE mask of the character's kit",
   ),
@@ -59,25 +62,32 @@ const GlobalArgsSchema = z.object({
   game: z.string().default("game").describe(
     "Name of the @keeb/bg-game instance whose index and saves to read",
   ),
-  levels: z.string().default("levels.html").describe(
-    "levels.html with proficiency pips per character (relative to the repo)",
+  levels: z.string().optional().describe(
+    "Optional HTML file (relative to the repo) planning future proficiency pips: per character an <h2> matching the member's h2, then a <table> whose rows have the XP in cell 2 and 'Long Sword → 3' entries in cell 4. Without it, the save's current proficiencies are used.",
   ),
-  recipes: z.string().default("/games/bg-eet/plain/bg2/thalan/dlg_bg1/thalan.d")
-    .describe("Thalantyr Item Upgrade dialogue source"),
+  recipes: z.string().optional().describe(
+    "Thalantyr Item Upgrade dialogue source (thalan/dlg_bg1/thalan.d in the install tree); omit to plan without crafting",
+  ),
   out: z.string().default("gear.html").describe(
     "Page written by page (relative to the repo)",
   ),
-  xpScale: z.number().default(0.5).describe(
-    "Install-wide kill XP factor (EET_Tweaks halves it)",
+  mapsDir: z.string().default("maps").describe(
+    "Directory (relative to the repo) for the per-area maps `next` requests: <mapsDir>/<area>/next.png",
+  ),
+  baselineSave: z.string().default("chapter {chapter} start").describe(
+    "Text (case-insensitive) in the name of the save gear marks progress against when `since` is not given; {chapter} is replaced by the current chapter",
+  ),
+  xpScale: z.number().default(1).describe(
+    "Install-wide kill XP factor (e.g. 0.5 when a tweak halves kill XP)",
   ),
   neutralWeight: z.number().default(0.5).describe(
     "Weight of kill XP from creatures neutral at spawn (many turn hostile by quest)",
   ),
-  excludePrefixes: z.array(z.string()).default(["h_"]).describe(
-    "Resref prefixes of sources ruled out (Gorgon's Eye)",
+  excludePrefixes: z.array(z.string()).default([]).describe(
+    "Resref prefixes of areas and sources ruled out (e.g. h_ for Gorgon's Eye)",
   ),
-  gatedStores: z.array(z.string()).default(["c0sasto2", "c0sascr2"]).describe(
-    "Stores no party member can open",
+  gatedStores: z.array(z.string()).default([]).describe(
+    "Store resrefs no party member can open",
   ),
   party: z.array(MemberSchema).describe(
     "Party members, in allocation priority order",
@@ -218,31 +228,32 @@ type Rec = Record<string, unknown>;
 type Handle = { name: string };
 type Ctx = {
   globalArgs: GlobalArgs;
-  logger: { info: (msg: string, props?: Record<string, unknown>) => void };
-  writeResource: (spec: string, name: string, data: Rec) => Promise<Handle>;
-  dataRepository: {
-    getContent: (
-      type: string,
-      model: string,
-      dataName: string,
-    ) => Promise<Uint8Array | null>;
+  logger: {
+    info: (msg: string, props?: Record<string, unknown>) => void;
+    warning: (msg: string, props?: Record<string, unknown>) => void;
   };
+  writeResource: (spec: string, name: string, data: Rec) => Promise<Handle>;
+  queryData: (predicate: string) => Promise<unknown[]>;
   readResource: (instance: string) => Promise<Rec | null>;
   definition: { name: string };
   repoDir: string;
 };
 
 const GAME_TYPE = "@keeb/bg-game";
-const decoder = new TextDecoder();
 
+/** Latest `name` written by behavior `model` of `type`, or null. Works on remote workers. */
 async function loadData(
   ctx: Ctx,
   type: string,
   model: string,
   name: string,
 ): Promise<Rec | null> {
-  const b = await ctx.dataRepository.getContent(type, model, name);
-  return b ? JSON.parse(decoder.decode(b)) as Rec : null;
+  const rows = await ctx.queryData(
+    `modelName == ${JSON.stringify(model)} && modelType == ${
+      JSON.stringify(type)
+    } && name == ${JSON.stringify(name)}`,
+  ) as { attributes?: Rec }[];
+  return rows[0]?.attributes ?? null;
 }
 async function need(ctx: Ctx, name: string, hint: string): Promise<Rec> {
   const d = await loadData(ctx, GAME_TYPE, ctx.globalArgs.game, name);
@@ -854,7 +865,7 @@ class Gear {
       )
     ) {
       const who = unescape(m[1]);
-      const key = args.party.find((c) => c.h2 === who)?.key;
+      const key = args.party.find((c) => c.h2 && c.h2 === who)?.key;
       if (!key) continue;
       const list = this.pips.get(key) ?? [];
       for (const row of m[2].matchAll(/<tr>([\s\S]*?)<\/tr>/g)) {
@@ -1851,21 +1862,29 @@ export const behavior = {
       }),
       execute: async (args: { since?: string }, context: Ctx) => {
         const a = context.globalArgs;
+        context.logger.info("Planning gear for {n} party members from {game}", {
+          n: a.party.length,
+          game: a.game,
+        });
         const { wm, save, all } = await loadWorld(context);
         const meta = await need(
           context,
           "meta",
           `swamp behavior run ${a.game} sync`,
         );
+        if (!meta.itemGroups || typeof meta.itemGroups !== "object") {
+          throw new Error(
+            `${a.game}/meta has no itemGroups. Run: swamp behavior run ${a.game} sync`,
+          );
+        }
         const items: It[] = [];
         for (const group of Object.keys(meta.itemGroups as Rec)) {
-          const d = await loadData(
+          const d = await need(
             context,
-            GAME_TYPE,
-            a.game,
             `items-${slug(group)}`,
+            `swamp behavior run ${a.game} sync (meta lists ${group} but its items are missing)`,
           );
-          for (const i of (d?.items ?? []) as Rec[]) {
+          for (const i of (d.items ?? []) as Rec[]) {
             if (!i.droppable || !i.name) continue;
             items.push({
               r: i.resref as string,
@@ -1914,8 +1933,30 @@ export const behavior = {
           `swamp behavior run ${a.game} table --input name=itemexcl`,
         );
         const excl = Object.keys(exclD.rows as Rec).map((k) => k.toLowerCase());
-        const levels = await Deno.readTextFile(repoPath(context, a.levels));
-        const recipes = await Deno.readTextFile(a.recipes).catch(() => "");
+        let levels = "";
+        if (a.levels) {
+          const path = repoPath(context, a.levels);
+          try {
+            levels = await Deno.readTextFile(path);
+          } catch (e) {
+            throw new Error(
+              `Cannot read levels file ${path}: ${
+                (e as Error).message
+              }. Fix the levels global argument or remove it to use the save's proficiencies.`,
+            );
+          }
+        }
+        let recipes = "";
+        if (a.recipes) {
+          try {
+            recipes = await Deno.readTextFile(a.recipes);
+          } catch (e) {
+            context.logger.warning(
+              "Cannot read recipes {path} ({error}); planning without Thalantyr crafts",
+              { path: a.recipes, error: (e as Error).message },
+            );
+          }
+        }
         const g = new Gear(a, wm, items, stores, excl, save, levels, recipes);
         const alloc = g.allocate(g.plan());
         const picksOf = (gg: Gear, al: typeof alloc, sid: string): Pick[] => {
@@ -1975,7 +2016,10 @@ export const behavior = {
         const baseName = args.since ||
           all.find((s) =>
             s.name !== save.name &&
-            new RegExp(`chapter ${chapterNow} start`, "i").test(s.name)
+            s.name.toLowerCase().includes(
+              a.baselineSave.replace("{chapter}", String(chapterNow))
+                .toLowerCase(),
+            )
           )?.name;
         let baseline: string | null = null;
         if (baseName) {
@@ -2059,6 +2103,10 @@ export const behavior = {
           stage: g.curStage,
           stages,
         });
+        context.logger.info("Wrote {name} ({stages} stages)", {
+          name: h.name,
+          stages: stages.length,
+        });
         return { dataHandles: [h] };
       },
     },
@@ -2072,6 +2120,7 @@ export const behavior = {
       }),
       execute: async (args: { limit?: number }, context: Ctx) => {
         const a = context.globalArgs;
+        context.logger.info("Ranking areas reachable from the newest save", {});
         const { wm, save } = await loadWorld(context);
         const gear = await context.readResource("gear");
         if (!gear) {
@@ -2370,7 +2419,9 @@ export const behavior = {
           hops: hops.get(s.o.area) ?? null,
           total: s.total,
           discover: discovery.get(s.o.area) ?? [],
-          map: i < MAPPED ? `maps/${s.o.area}/next.png` : null,
+          map: i < MAPPED
+            ? `${a.mapsDir.replace(/\/+$/, "")}/${s.o.area}/next.png`
+            : null,
           gear: {
             score: s.gs,
             raw: r1(s.o.gearRaw),
@@ -2468,7 +2519,7 @@ export const behavior = {
             notes,
             doors: true,
             zoom: 2,
-            out: `${context.repoDir}/${o.map}`,
+            out: repoPath(context, o.map!),
           };
         });
         for (const o of options.slice(0, 5)) {
@@ -2497,6 +2548,14 @@ export const behavior = {
           options,
           mapRequests,
         });
+        context.logger.info(
+          "Wrote {name}: {n} areas ranked, {m} maps requested",
+          {
+            name: h.name,
+            n: options.length,
+            m: mapRequests.length,
+          },
+        );
         return { dataHandles: [h] };
       },
     },
@@ -2517,10 +2576,22 @@ export const behavior = {
           );
         }
         const out = repoPath(context, context.globalArgs.out);
-        const html = renderPage(
-          gear as z.infer<typeof GearSchema>,
-          next as z.infer<typeof NextSchema>,
-        );
+        context.logger.info("Writing {out} from {save}", {
+          out,
+          save: gear.save as string,
+        });
+        // map links relative to the page, wherever out and mapsDir point
+        const nx = next as z.infer<typeof NextSchema>;
+        const linked = {
+          ...nx,
+          options: nx.options.map((o) => ({
+            ...o,
+            map: o.map
+              ? relative(dirname(out), repoPath(context, o.map))
+              : null,
+          })),
+        };
+        const html = renderPage(gear as z.infer<typeof GearSchema>, linked);
         await Deno.writeTextFile(out, html.text);
         context.logger.info(
           "{out}: {checks} checks, {done} done from the save",

@@ -131,12 +131,12 @@ export async function renderMap(
     ctx.lineWidth = 3;
     ctx.strokeStyle = "#000000";
     ctx.beginPath();
-    ctx.arc(X, Y0, 8, 0, Math.PI * 1.999);
+    ctx.arc(X, Y0, 8, 0, Math.PI * 1.999, false);
     ctx.stroke();
     ctx.strokeStyle = m.color;
     ctx.lineWidth = 2;
     ctx.beginPath();
-    ctx.arc(X, Y0, 7, 0, Math.PI * 1.999);
+    ctx.arc(X, Y0, 7, 0, Math.PI * 1.999, false);
     ctx.stroke();
     if (!fontLoaded || !m.label) continue;
     const tw = ctx.measureText(m.label).width;
